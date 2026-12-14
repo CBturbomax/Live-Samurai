@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { WebSocketServer, WebSocket } from 'ws';
+import * as selftest from './selftest.mjs';
 
 const html = await readFile(new URL('./index.html', import.meta.url));
 const port = Number(process.env.PORT || 3000);
@@ -125,6 +126,14 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ serverKey: Boolean(GEMINI_KEY), refineModels: GEMINI_KEY ? available(await refineCandidates(GEMINI_KEY)) : [] }));
   } else if (req.url === '/refine' && req.method === 'POST') {
     await handleRefine(req, res);
+  } else if (req.url?.startsWith('/selftest/start')) {
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (!GEMINI_KEY || !selftest.tokenOk(q.get('token'))) { res.writeHead(403); res.end('forbidden'); return; }
+    try { await selftest.start({ url: GEMINI_URL, key: GEMINI_KEY, minutes: Math.min(90, Number(q.get('minutes')) || 50) }); res.writeHead(200); res.end('started'); }
+    catch (e) { res.writeHead(500); res.end(String(e.message)); }
+  } else if (req.url === '/selftest/result') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(selftest.results(), null, 1));
   } else if (req.url === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ ...stats, uptime: Math.round(process.uptime()), events }, null, 1));

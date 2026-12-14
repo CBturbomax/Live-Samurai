@@ -125,6 +125,9 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ serverKey: Boolean(GEMINI_KEY), refineModels: GEMINI_KEY ? available(await refineCandidates(GEMINI_KEY)) : [] }));
   } else if (req.url === '/refine' && req.method === 'POST') {
     await handleRefine(req, res);
+  } else if (req.url === '/stats') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ...stats, uptime: Math.round(process.uptime()), events }, null, 1));
   } else if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok');
   } else { res.writeHead(404); res.end('Not found'); }
@@ -136,21 +139,57 @@ const safeReason = reason => Buffer.from(String(reason || '')).subarray(0, 120).
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
+// Recent relay events, readable at /stats, so a stopped session can be explained afterwards.
+const events = [];
+const stats = { opened: 0, active: 0, upstreamPongs: 0, clientPongs: 0, upstreamDead: 0, clientDead: 0 };
+function note(msg) { const line = new Date().toISOString().slice(11, 19) + ' ' + msg; events.push(line); if (events.length > 80) events.shift(); console.log(line); }
+
 server.on('upgrade', (req, socket, head) => {
   const sameSite = () => { try { return new URL(req.headers.origin).host === req.headers.host; } catch { return false; } };
   if (req.url !== '/live' || !GEMINI_KEY || !sameSite()) { socket.destroy(); return; }
   wss.handleUpgrade(req, socket, head, client => {
+    const id = ++stats.opened, t0 = Date.now(); stats.active++;
+    const age = () => Math.round((Date.now() - t0) / 1000) + 's';
     const upstream = new WebSocket(GEMINI_URL + '?key=' + encodeURIComponent(GEMINI_KEY));
     const queue = [];
+    // Heartbeat both ways: a connection that died without a close frame (Wi-Fi drop, sleeping laptop, proxy cut)
+    // is noticed within about a minute and closed, so the page reconnects and no Gemini session is left hanging.
+    let clientSeen = Date.now(), upstreamSeen = Date.now();
+    client.on('pong', () => { clientSeen = Date.now(); stats.clientPongs++; });
+    upstream.on('pong', () => { upstreamSeen = Date.now(); stats.upstreamPongs++; });
+    const beat = setInterval(() => {
+      const now = Date.now();
+      if (now - clientSeen > 65000) { stats.clientDead++; note(`#${id} page stopped answering after ${age()}`); client.terminate(); return; }
+      if (upstream.readyState === WebSocket.OPEN && now - upstreamSeen > 65000) { stats.upstreamDead++; note(`#${id} Gemini stopped answering after ${age()}`); upstream.terminate(); return; }
+      try { client.ping(); } catch {}
+      if (upstream.readyState === WebSocket.OPEN) try { upstream.ping(); } catch {}
+    }, 20000);
     client.on('message', (data, isBinary) => {
+      clientSeen = Date.now();
+      // The page's own keep-alive check: answer here, never forward it to Gemini.
+      if (!isBinary && data.length < 40 && data.toString().startsWith('{"ping"')) {
+        if (client.readyState === WebSocket.OPEN) client.send(data.toString().replace('ping', 'pong'));
+        return;
+      }
       if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary: isBinary });
       else if (queue.length < 200) queue.push([data, isBinary]);
     });
     upstream.on('open', () => { for (const [data, isBinary] of queue.splice(0)) upstream.send(data, { binary: isBinary }); });
-    upstream.on('message', (data, isBinary) => { if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary }); });
-    upstream.on('close', (code, reason) => { if (client.readyState <= WebSocket.OPEN) client.close(safeCode(code), safeReason(reason)); });
-    upstream.on('error', err => { console.error('Gemini upstream error:', err.message); if (client.readyState <= WebSocket.OPEN) client.close(1011, 'Gemini upstream error'); });
-    client.on('close', () => { if (upstream.readyState <= WebSocket.OPEN) upstream.close(); });
+    upstream.on('message', (data, isBinary) => {
+      upstreamSeen = Date.now();
+      if (data.length < 300 && data.includes('goAway')) note(`#${id} Gemini goAway after ${age()}: ${data.toString().slice(0, 120)}`);
+      if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary });
+    });
+    upstream.on('close', (code, reason) => {
+      note(`#${id} Gemini closed ${code} after ${age()} ${safeReason(reason)}`);
+      if (client.readyState <= WebSocket.OPEN) client.close(safeCode(code), safeReason(reason));
+    });
+    upstream.on('error', err => { note(`#${id} Gemini error after ${age()}: ${err.message}`); if (client.readyState <= WebSocket.OPEN) client.close(1011, 'Gemini upstream error'); });
+    client.on('close', code => {
+      clearInterval(beat); stats.active--;
+      note(`#${id} page closed ${code} after ${age()}`);
+      if (upstream.readyState <= WebSocket.OPEN) upstream.close();
+    });
     client.on('error', () => upstream.terminate());
   });
 });

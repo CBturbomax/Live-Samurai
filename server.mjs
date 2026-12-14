@@ -146,7 +146,10 @@ function note(msg) { const line = new Date().toISOString().slice(11, 19) + ' ' +
 
 server.on('upgrade', (req, socket, head) => {
   const sameSite = () => { try { return new URL(req.headers.origin).host === req.headers.host; } catch { return false; } };
-  if (req.url !== '/live' || !GEMINI_KEY || !sameSite()) { socket.destroy(); return; }
+  if (req.url !== '/live' || !GEMINI_KEY || !sameSite()) {
+    note(`refused upgrade: url=${String(req.url).slice(0, 40)} key=${Boolean(GEMINI_KEY)} origin=${String(req.headers.origin).slice(0, 60)} host=${String(req.headers.host).slice(0, 60)}`);
+    socket.destroy(); return;
+  }
   wss.handleUpgrade(req, socket, head, client => {
     const id = ++stats.opened, t0 = Date.now(); stats.active++;
     const age = () => Math.round((Date.now() - t0) / 1000) + 's';
